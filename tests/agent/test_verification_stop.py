@@ -129,6 +129,8 @@ def test_no_suite_nudge_requests_temp_script(tmp_path, monkeypatch):
     assert tempfile.gettempdir() in nudge
     assert "ad-hoc verification" in nudge
     assert "suite green" in nudge
+    assert "Do not send a verification-only final response" in nudge
+    assert "artifact or conclusion first" in nudge
 
 
 def test_ad_hoc_pass_satisfies_no_suite_stop_loop(tmp_path, monkeypatch):

@@ -138,7 +138,7 @@ def build_verify_on_stop_nudge(
             "Run the relevant verification command now ("
             + ", ".join(f"`{cmd}`" for cmd in verify_commands[:3])
             + (", ..." if len(verify_commands) > 3 else "")
-            + "), read any failure, repair the code, and summarize what passed."
+            + "), read any failure, and repair the code if needed."
         )
     else:
         temp_dir = tempfile.gettempdir()
@@ -146,9 +146,8 @@ def build_verify_on_stop_nudge(
             "No canonical test/lint/build command was detected. Create a focused "
             f"temporary verification script under `{temp_dir}` using an OS-safe "
             "`tempfile` path with a `hermes-verify-` filename prefix, run it "
-            "against the changed behavior, clean it up when possible, and "
-            "summarize it explicitly as ad-hoc verification rather than suite "
-            "green."
+            "against the changed behavior, and clean it up when possible. Label "
+            "this evidence as ad-hoc verification rather than suite green."
         )
 
     return (
@@ -156,8 +155,11 @@ def build_verify_on_stop_nudge(
         "fresh passing verification evidence yet.\n\n"
         f"Verification status: {_status_detail(status)}\n\n"
         f"Changed paths:\n{_format_changed_paths(paths)}\n\n"
-        f"{command_instruction} If verification is not possible, explain the "
-        "concrete blocker instead of claiming the work is fully verified.]"
+        f"{command_instruction} Then answer the user's original request with the "
+        "artifact or conclusion first, and include verification only as a concise "
+        "supporting line. Do not send a verification-only final response. If "
+        "verification is not possible, explain the concrete blocker instead of "
+        "claiming the work is fully verified.]"
     )
 
 
