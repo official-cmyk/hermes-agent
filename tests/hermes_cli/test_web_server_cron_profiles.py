@@ -51,6 +51,31 @@ def test_call_cron_for_profile_routes_storage_and_restores_globals(isolated_prof
 
 
 @pytest.mark.asyncio
+async def test_cron_profile_scan_is_lightweight_for_dashboard_polling(
+    isolated_profiles, monkeypatch
+):
+    """The dashboard polls /api/cron/jobs; it must not call the heavyweight
+    profile listing path because that counts skills with rglob() and can stall
+    the FastAPI event loop for every other dashboard endpoint.
+    """
+    from hermes_cli import profiles as profiles_mod
+    from hermes_cli import web_server
+
+    calls = []
+
+    def fail_if_heavy_profile_listing_runs():
+        calls.append("list_profiles")
+        raise AssertionError("cron dashboard must not call list_profiles()")
+
+    monkeypatch.setattr(profiles_mod, "list_profiles", fail_if_heavy_profile_listing_runs)
+
+    jobs = await web_server.list_cron_jobs(profile="all")
+
+    assert jobs == []
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_list_cron_jobs_all_includes_default_and_named_profiles(isolated_profiles):
     from hermes_cli import web_server
 

@@ -7783,13 +7783,50 @@ _CRON_PROFILE_LOCK = threading.RLock()
 
 
 def _cron_profile_dicts() -> List[Dict[str, Any]]:
-    """Return dashboard profile records, falling back to a directory scan."""
+    """Return lightweight profile records for cron dashboard fan-out.
+
+    ``/api/cron/jobs`` is polled frequently by the dashboard. Do not call
+    ``profiles.list_profiles()`` here: that endpoint-oriented helper computes
+    UI metadata such as ``skill_count`` via ``skills_dir.rglob('SKILL.md')``
+    and performs liveness probes. If a filesystem scan stalls, it blocks the
+    FastAPI event loop and makes unrelated endpoints such as ``/api/status``
+    and auth ticket minting look like session-expiration failures.
+
+    Cron routing only needs stable ``name``/``path`` pairs. Reuse the gateway's
+    lightweight profile discovery path, which deliberately avoids config reads,
+    skill counts, and gateway-running probes.
+    """
     from hermes_cli import profiles as profiles_mod
+
     try:
-        return [_profile_to_dict(p) for p in profiles_mod.list_profiles()]
+        pairs = profiles_mod.profiles_to_serve(multiplex=True)
     except Exception:
-        _log.exception("Failed to list profiles for cron dashboard; falling back to directory scan")
-        return _fallback_profile_dicts(profiles_mod)
+        _log.exception("Failed to list lightweight profiles for cron dashboard")
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    for name, home in pairs:
+        name = str(name or "").strip()
+        if not name:
+            continue
+        home = Path(home)
+        rows.append({
+            "name": name,
+            "path": str(home),
+            "is_default": name == "default",
+            "model": None,
+            "provider": None,
+            "has_env": (home / ".env").exists(),
+            "skill_count": 0,
+            "gateway_running": False,
+            "description": "",
+            "description_auto": False,
+            "distribution_name": None,
+            "distribution_version": None,
+            "distribution_source": None,
+            "has_alias": False,
+        })
+    return rows
 
 
 def _cron_profile_home(profile: Optional[str]) -> Tuple[str, Path]:
