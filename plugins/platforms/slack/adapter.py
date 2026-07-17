@@ -10,6 +10,7 @@ Uses slack-bolt (Python) with Socket Mode for:
 
 import asyncio
 import contextvars
+import inspect
 import json
 import logging
 import os
@@ -473,12 +474,26 @@ class SlackAdapter(BasePlatformAdapter):
         self._socket_watchdog_task: Optional[asyncio.Task] = None
         self._socket_reconnect_lock = asyncio.Lock()
         self._socket_watchdog_interval_s = 15.0
+        # ``SocketModeClient`` owns reconnecting a dropped transport.  Observe
+        # a disconnect for long enough to distinguish that normal recovery
+        # from a stuck transport, then make only one in-place nudge until a
+        # confirmed reconnection resets this state.
+        self._socket_transport_disconnected_since: Optional[float] = None
+        self._socket_transport_recovery_attempted = False
+        self._socket_transport_disconnect_grace_s = 60.0
+        self._socket_transport_recovery_timeout_s = 10.0
+
+    def _reset_socket_transport_observation(self) -> None:
+        """Forget a completed Socket Mode transport disconnect observation."""
+        self._socket_transport_disconnected_since = None
+        self._socket_transport_recovery_attempted = False
 
     def _start_socket_mode_handler(self) -> None:
         """Start the Slack Socket Mode background task."""
         if not self._app or not self._app_token:
             raise RuntimeError("Socket Mode requires an initialized app and app token")
 
+        self._reset_socket_transport_observation()
         self._handler = AsyncSocketModeHandler(
             self._app, self._app_token, proxy=self._proxy_url
         )
@@ -494,6 +509,7 @@ class SlackAdapter(BasePlatformAdapter):
         task = self._socket_mode_task
         self._handler = None
         self._socket_mode_task = None
+        self._reset_socket_transport_observation()
 
         if handler is not None:
             try:
@@ -556,6 +572,62 @@ class SlackAdapter(BasePlatformAdapter):
                     "[Slack] Socket Mode reconnect failed: %s", exc, exc_info=True
                 )
 
+    async def _recover_stuck_socket_transport(self) -> None:
+        """Ask Slack SDK once to recover a persistently disconnected transport.
+
+        Never close or rebuild the handler here: the SDK may already have a
+        detached auto-reconnect coroutine using its aiohttp session. Closing
+        that session turns its retry loop into repeated ``Session is closed``
+        errors. A failed or unsupported in-place recovery is deliberately
+        terminal for this disconnected observation; the SDK remains free to
+        continue its own reconnect policy.
+        """
+        async with self._socket_reconnect_lock:
+            if not self._running or self._socket_transport_recovery_attempted:
+                return
+
+            if await self._socket_transport_connected() is True:
+                self._reset_socket_transport_observation()
+                return
+
+            self._socket_transport_recovery_attempted = True
+            client = getattr(self._handler, "client", None)
+            reconnect = getattr(client, "connect_to_new_endpoint", None)
+            if not callable(reconnect):
+                logger.warning(
+                    "[Slack] Socket Mode transport stayed disconnected; "
+                    "SDK has no in-place reconnect method, leaving its recovery active"
+                )
+                return
+
+            logger.warning(
+                "[Slack] Socket Mode transport stayed disconnected; "
+                "requesting one in-place SDK reconnect"
+            )
+            try:
+                result = reconnect(force=True)
+                if not inspect.isawaitable(result):
+                    logger.warning(
+                        "[Slack] Socket Mode in-place reconnect was not awaitable; "
+                        "leaving SDK recovery active"
+                    )
+                    return
+                await asyncio.wait_for(
+                    result,
+                    timeout=self._socket_transport_recovery_timeout_s,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[Slack] Socket Mode in-place reconnect timed out; "
+                    "leaving SDK recovery active"
+                )
+            except Exception as exc:  # pragma: no cover - defensive logging
+                logger.warning(
+                    "[Slack] Socket Mode in-place reconnect failed: %s; "
+                    "leaving SDK recovery active",
+                    exc,
+                )
+
     async def _socket_watchdog_loop(self) -> None:
         """Monitor Socket Mode and reconnect if the task/transport dies.
 
@@ -579,8 +651,24 @@ class SlackAdapter(BasePlatformAdapter):
                     continue
 
                 connected = await self._socket_transport_connected()
+                if connected is True:
+                    self._reset_socket_transport_observation()
+                    continue
+
                 if connected is False:
-                    await self._restart_socket_mode("transport disconnected")
+                    now = time.monotonic()
+                    if self._socket_transport_disconnected_since is None:
+                        self._socket_transport_disconnected_since = now
+                        logger.warning(
+                            "[Slack] Socket Mode transport disconnected; "
+                            "letting the SDK auto-reconnect"
+                        )
+                    elif (
+                        not self._socket_transport_recovery_attempted
+                        and now - self._socket_transport_disconnected_since
+                        >= self._socket_transport_disconnect_grace_s
+                    ):
+                        await self._recover_stuck_socket_transport()
             except asyncio.CancelledError:
                 raise
             except Exception:  # pragma: no cover - defensive logging

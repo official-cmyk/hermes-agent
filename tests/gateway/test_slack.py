@@ -459,10 +459,151 @@ class TestSlackSocketWatchdog:
                 await adapter.disconnect()
 
     @pytest.mark.asyncio
-    async def test_watchdog_reconnects_when_transport_reports_disconnected(self):
+    async def test_watchdog_does_not_close_handler_while_sdk_reconnects_transport(self):
+        """A disconnected transport belongs to Slack SDK's reconnect loop.
+
+        The SDK can keep an internal reconnect coroutine alive after Socket
+        Mode reports disconnected. Closing the handler during that coroutine
+        closes its aiohttp session, which turns the reconnect into an endless
+        ``Session is closed`` error loop. The watchdog must leave that handler
+        alone, with only one bounded in-place recovery attempt per continuous
+        disconnected period.
+        """
         adapter = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-fake"))
-        adapter._socket_watchdog_interval_s = 0.01
+        adapter._socket_watchdog_interval_s = 0.005
+        adapter._socket_transport_disconnect_grace_s = 0.05
+        adapter._socket_transport_recovery_timeout_s = 0.05
+        instances = []
+
+        class FakeSocketClient:
+            def __init__(self, handler):
+                self.handler = handler
+                self.proxy = None
+                self.connected = True
+                self.in_place_reconnect_calls = 0
+
+            def is_connected(self):
+                return self.connected
+
+            async def connect_to_new_endpoint(self, *, force=False):
+                assert force is True
+                self.in_place_reconnect_calls += 1
+
+        class FakeHandler:
+            def __init__(self, app, app_token, proxy=None):
+                self.app = app
+                self.app_token = app_token
+                self.proxy = proxy
+                self.closed = False
+                self.start_calls = 0
+                self.closed_session_errors = 0
+                self._start_event = asyncio.Event()
+                self._detached_reconnect_task = None
+                self.client = FakeSocketClient(self)
+                self.client.proxy = proxy
+                instances.append(self)
+
+            async def start_async(self):
+                self.start_calls += 1
+                await self._start_event.wait()
+
+            def start_detached_sdk_reconnect(self):
+                async def _sdk_reconnect_loop():
+                    while True:
+                        if self.closed:
+                            self.closed_session_errors += 1
+                        await asyncio.sleep(0)
+
+                self._detached_reconnect_task = asyncio.create_task(
+                    _sdk_reconnect_loop()
+                )
+
+            async def stop_detached_sdk_reconnect(self):
+                task = self._detached_reconnect_task
+                if task is None:
+                    return
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+            async def close_async(self):
+                self.closed = True
+                self._start_event.set()
+
+        with contextlib.ExitStack() as stack:
+            for p in self._patch_stack(FakeHandler):
+                stack.enter_context(p)
+
+            try:
+                assert await adapter.connect() is True
+                assert len(instances) == 1
+
+                handler = instances[0]
+
+                # A short disconnect is normal SDK reconnect territory.
+                handler.client.connected = False
+                await asyncio.sleep(0.01)
+                handler.client.connected = True
+                await asyncio.sleep(0.01)
+                assert handler.client.in_place_reconnect_calls == 0
+                assert len(instances) == 1
+                assert handler.closed is False
+
+                handler.client.connected = False
+                handler.start_detached_sdk_reconnect()
+
+                for _ in range(40):
+                    if handler.client.in_place_reconnect_calls == 1:
+                        break
+                    await asyncio.sleep(0.005)
+
+                assert handler.client.in_place_reconnect_calls == 1
+                assert len(instances) == 1
+                assert handler.closed is False
+                assert handler.closed_session_errors == 0
+
+                # Persistent false observations must not turn into adapter
+                # retry churn or handler rebuilds.
+                await asyncio.sleep(0.05)
+                assert handler.client.in_place_reconnect_calls == 1
+                assert len(instances) == 1
+                assert handler.closed_session_errors == 0
+
+                # A confirmed reconnection opens a new future disconnected
+                # period, rather than leaving the adapter permanently latched.
+                handler.client.connected = True
+                await asyncio.sleep(0.02)
+                handler.client.connected = False
+                for _ in range(40):
+                    if handler.client.in_place_reconnect_calls == 2:
+                        break
+                    await asyncio.sleep(0.005)
+
+                assert handler.client.in_place_reconnect_calls == 2
+                assert len(instances) == 1
+                assert handler.closed_session_errors == 0
+            finally:
+                if instances:
+                    await instances[0].stop_detached_sdk_reconnect()
+                await adapter.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_watchdog_bounds_one_stuck_in_place_transport_recovery(self):
+        """A stuck SDK recovery must not block or turn into adapter retries."""
+        adapter = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-fake"))
+        adapter._socket_watchdog_interval_s = 0.005
+        adapter._socket_transport_disconnect_grace_s = 0.01
+        adapter._socket_transport_recovery_timeout_s = 0.01
         factory, instances = self._make_fake_handler_factory()
+        recovery_started = asyncio.Event()
+        recovery_calls = 0
+
+        async def _stuck_reconnect(*, force=False):
+            nonlocal recovery_calls
+            assert force is True
+            recovery_calls += 1
+            recovery_started.set()
+            await asyncio.Event().wait()
 
         with contextlib.ExitStack() as stack:
             for p in self._patch_stack(factory):
@@ -470,18 +611,18 @@ class TestSlackSocketWatchdog:
 
             try:
                 assert await adapter.connect() is True
+                handler = instances[0]
+                handler.client.is_connected = lambda: False
+                handler.client.connect_to_new_endpoint = _stuck_reconnect
+
+                await asyncio.wait_for(recovery_started.wait(), timeout=0.2)
+                await asyncio.sleep(0.03)
+
+                assert recovery_calls == 1
+                assert handler.closed is False
                 assert len(instances) == 1
-
-                instances[0].client.is_connected = lambda: False
-
-                for _ in range(40):
-                    if len(instances) >= 2:
-                        break
-                    await asyncio.sleep(0.01)
-
-                assert len(instances) >= 2, "watchdog did not heal dead transport"
-                assert instances[0].closed is True
-                assert adapter._handler is instances[-1]
+                assert adapter._socket_watchdog_task is not None
+                assert not adapter._socket_watchdog_task.done()
             finally:
                 await adapter.disconnect()
 
