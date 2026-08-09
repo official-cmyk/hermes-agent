@@ -23,6 +23,7 @@ from tools.delegate_tool import (
     DelegateEvent,
     _get_max_concurrent_children,
     _load_config,
+    _aggregate_fan_in,
     delegate_task,
     _build_child_agent,
     _build_child_progress_callback,
@@ -420,6 +421,8 @@ class TestDelegateObservability(unittest.TestCase):
             entry = result["results"][0]
 
             # Core observability fields
+            self.assertEqual(entry["status"], "completed")
+            self.assertEqual(entry["terminal_reason"], "COMPLETED")
             self.assertEqual(entry["model"], "claude-sonnet-4-6")
             self.assertEqual(entry["exit_reason"], "completed")
             self.assertEqual(entry["tokens"]["input"], 5000)
@@ -516,7 +519,7 @@ class TestDelegateObservability(unittest.TestCase):
             self.assertEqual(trace[2]["status"], "ok")
             self.assertIn("result_bytes", trace[2])
 
-    def test_empty_sentinel_marks_status_failed(self):
+    def test_empty_sentinel_marks_status_error(self):
         """Regression: a child that returns the literal '(empty)' sentinel
         (emitted by run_agent.py when the LLM returns empty responses after
         retries — e.g. transport misrouting) must be reported as failed, not
@@ -539,7 +542,391 @@ class TestDelegateObservability(unittest.TestCase):
             MockAgent.return_value = mock_child
 
             result = json.loads(delegate_task(goal="Test empty sentinel", parent_agent=parent))
-            self.assertEqual(result["results"][0]["status"], "failed")
+            self.assertEqual(result["results"][0]["status"], "error")
+            self.assertEqual(
+                result["results"][0]["terminal_reason"], "HARD_FAILURE"
+            )
+
+    def test_runtime_incomplete_summary_without_checkpoint_is_not_partial(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "verified partial work",
+                "completed": False,
+                "interrupted": False,
+                "turn_exit_reason": "max_iterations_reached(10/10)",
+                "exit_reason": "legacy-detail",
+                "api_calls": 10,
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            result = json.loads(delegate_task(goal="partial", parent_agent=parent))
+            entry = result["results"][0]
+
+            self.assertEqual(entry["status"], "error")
+            self.assertEqual(entry["summary"], "verified partial work")
+            self.assertEqual(entry["terminal_reason"], "BUDGET_EXHAUSTED")
+            self.assertEqual(entry["exit_reason"], "max_iterations_reached(10/10)")
+
+    def test_runtime_max_iterations_reached_maps_to_budget(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "checkpointed work",
+                "completed": False,
+                "turn_exit_reason": "max_iterations_reached(10/10)",
+                "exit_reason": "legacy-detail",
+                "api_calls": 10,
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="budget", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["terminal_reason"], "BUDGET_EXHAUSTED")
+            self.assertEqual(entry["exit_reason"], "max_iterations_reached(10/10)")
+
+    def test_blank_turn_exit_reason_falls_back_to_budget_exit_reason(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done",
+                "completed": True,
+                "turn_exit_reason": "",
+                "exit_reason": "max_iterations",
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="blank exit reason", parent_agent=parent)
+            )["results"][0]
+
+            self.assertNotEqual(entry["status"], "completed")
+            self.assertEqual(entry["terminal_reason"], "BUDGET_EXHAUSTED")
+            self.assertEqual(entry["exit_reason"], "max_iterations")
+
+    def test_whitespace_turn_exit_reason_falls_back_to_budget_exit_reason(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done",
+                "completed": True,
+                "turn_exit_reason": "  \t\n",
+                "exit_reason": "max_iterations",
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="whitespace exit reason", parent_agent=parent)
+            )["results"][0]
+
+            self.assertNotEqual(entry["status"], "completed")
+            self.assertEqual(entry["terminal_reason"], "BUDGET_EXHAUSTED")
+            self.assertEqual(entry["exit_reason"], "max_iterations")
+
+    def test_failed_with_text_is_hard_failure(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "work text",
+                "completed": False,
+                "failed": True,
+                "turn_exit_reason": "text_response(stop)",
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="failed", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["status"], "error")
+            self.assertEqual(entry["terminal_reason"], "HARD_FAILURE")
+
+    def test_incomplete_text_without_checkpoint_is_not_partial(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "unverified work",
+                "completed": False,
+                "turn_exit_reason": "unknown",
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="unverified", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["status"], "error")
+            self.assertNotEqual(entry["status"], "partial")
+            self.assertEqual(entry["terminal_reason"], "HARD_FAILURE")
+
+    def test_verified_checkpoint_is_partial_and_preserved(self):
+        parent = _make_mock_parent(depth=0)
+        checkpoint = {
+            "completed_criteria": ["criterion A"],
+            "remaining_criteria": ("criterion B",),
+            "resume_instruction": "Resume criterion B next.",
+            "artifacts": ["report.md"],
+            "tests": ["pytest tests/tools/test_delegate.py"],
+            "files_changed": ["tools/delegate_tool.py"],
+        }
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "verified partial work",
+                "completed": False,
+                "turn_exit_reason": "max_iterations_reached(10/10)",
+                "messages": [],
+                **checkpoint,
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="partial", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["status"], "partial")
+            self.assertEqual(entry["terminal_reason"], "BUDGET_EXHAUSTED")
+            for key, value in checkpoint.items():
+                self.assertEqual(entry[key], list(value) if isinstance(value, tuple) else value)
+
+    def test_empty_runtime_response_is_error_not_partial(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "",
+                "completed": False,
+                "interrupted": False,
+                "exit_reason": "max_iterations",
+                "api_calls": 10,
+                "messages": [],
+            }
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="empty", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["status"], "error")
+            self.assertNotEqual(entry["status"], "partial")
+            self.assertNotEqual(entry["status"], "completed")
+            self.assertEqual(entry["terminal_reason"], "BUDGET_EXHAUSTED")
+
+    def test_exception_is_hard_failure(self):
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.side_effect = RuntimeError("child crashed")
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="crash", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["status"], "error")
+            self.assertEqual(entry["terminal_reason"], "HARD_FAILURE")
+
+    def test_configured_wait_timeout_is_interrupted(self):
+        parent = _make_mock_parent(depth=0)
+
+        with (
+            patch("run_agent.AIAgent") as MockAgent,
+            patch("tools.delegate_tool._get_child_timeout", return_value=0.01),
+        ):
+            mock_child = MagicMock()
+            mock_child.get_activity_summary.return_value = {"api_call_count": 0}
+
+            def _run(*args, **kwargs):
+                time.sleep(0.05)
+                return {
+                    "final_response": "late",
+                    "completed": False,
+                    "exit_reason": "max_iterations",
+                }
+
+            mock_child.run_conversation.side_effect = _run
+            MockAgent.return_value = mock_child
+
+            entry = json.loads(
+                delegate_task(goal="wait", parent_agent=parent)
+            )["results"][0]
+
+            self.assertEqual(entry["status"], "interrupted")
+            self.assertEqual(entry["terminal_reason"], "WAIT_TIMEOUT")
+            self.assertNotEqual(entry["status"], "partial")
+
+    def _run_batch_with_entries(self, entries):
+        parent = _make_mock_parent(depth=0)
+        creds = {
+            "model": "m", "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None, "command": None,
+            "args": None,
+        }
+
+        def _fake_child(**kwargs):
+            child = MagicMock()
+            child._delegate_role = "leaf"
+            return child
+
+        def _fake_run(task_index, goal, child=None, parent_agent=None, **kwargs):
+            return dict(entries[task_index])
+
+        with (
+            patch("tools.delegate_tool._resolve_delegation_credentials", return_value=creds),
+            patch("tools.delegate_tool._build_child_preserving_parent_tools", side_effect=_fake_child),
+            patch("tools.delegate_tool._run_single_child", side_effect=_fake_run),
+        ):
+            return json.loads(
+                delegate_task(
+                    tasks=[{"goal": "one"}, {"goal": "two"}],
+                    parent_agent=parent,
+                )
+            )
+
+    def test_batch_all_complete_has_completed_fan_in(self):
+        result = self._run_batch_with_entries([
+            {
+                "task_index": 0, "status": "completed", "summary": "one",
+                "terminal_reason": "COMPLETED",
+            },
+            {
+                "task_index": 1, "status": "completed", "summary": "two",
+                "terminal_reason": "COMPLETED",
+            },
+        ])
+
+        self.assertEqual(result["fan_in_status"], "completed")
+        self.assertEqual(result["terminal_counts"], {"completed": 2})
+        self.assertEqual(result["failed_task_indices"], [])
+        self.assertEqual(result["resume_instructions"], {})
+
+    def test_batch_partial_has_failed_index_and_resume(self):
+        result = self._run_batch_with_entries([
+            {
+                "task_index": 0, "status": "completed", "summary": "one",
+                "terminal_reason": "COMPLETED",
+            },
+            {
+                "task_index": 1,
+                "status": "partial",
+                "summary": "two partial",
+                "resume_instruction": "Continue task 1's remaining work.",
+            },
+        ])
+
+        self.assertEqual(result["fan_in_status"], "partial")
+        self.assertEqual(result["failed_task_indices"], [1])
+        self.assertEqual(
+            result["resume_instructions"],
+            {"1": "Continue task 1's remaining work."},
+        )
+
+    def test_batch_error_or_interrupted_cannot_be_completed(self):
+        result = self._run_batch_with_entries([
+            {
+                "task_index": 0, "status": "completed", "summary": "one",
+                "terminal_reason": "COMPLETED",
+            },
+            {
+                "task_index": 1,
+                "status": "interrupted",
+                "summary": "",
+                "terminal_reason": "WAIT_TIMEOUT",
+                "resume_instruction": "Resume task 1 after the wait timeout.",
+            },
+        ])
+
+        self.assertEqual(result["fan_in_status"], "partial")
+        self.assertEqual(result["failed_task_indices"], [1])
+
+    def test_batch_missing_or_duplicate_indices_fail_closed(self):
+        missing = self._run_batch_with_entries([
+            {"task_index": 0, "status": "completed", "summary": "one"},
+            {"status": "completed", "summary": "missing index"},
+        ])
+        self.assertEqual(missing["fan_in_status"], "blocked")
+
+        duplicate = self._run_batch_with_entries([
+            {
+                "task_index": 0, "status": "completed", "summary": "one",
+                "terminal_reason": "COMPLETED",
+            },
+            {
+                "task_index": 0, "status": "completed", "summary": "duplicate",
+                "terminal_reason": "COMPLETED",
+            },
+        ])
+
+        self.assertEqual(duplicate["fan_in_status"], "blocked")
+        self.assertEqual(duplicate["failed_task_indices"], [1])
+
+
+class TestDelegateFanIn(unittest.TestCase):
+    def test_completed_with_empty_summary_is_blocked(self):
+        result = _aggregate_fan_in([
+            {
+                "task_index": 0,
+                "status": "completed",
+                "summary": "   ",
+                "terminal_reason": "COMPLETED",
+            },
+        ], 1)
+
+        self.assertEqual(result["fan_in_status"], "blocked")
+        self.assertEqual(result["failed_task_indices"], [0])
+
+    def test_completed_requires_exact_completed_terminal_reason(self):
+        for terminal_reason in (None, "BUDGET_EXHAUSTED"):
+            entry = {
+                "task_index": 0,
+                "status": "completed",
+                "summary": "usable result",
+            }
+            if terminal_reason is not None:
+                entry["terminal_reason"] = terminal_reason
+
+            result = _aggregate_fan_in([entry], 1)
+
+            self.assertEqual(result["fan_in_status"], "blocked")
+            self.assertEqual(result["failed_task_indices"], [0])
+
+    def test_completed_error_or_sentinel_summary_is_blocked_and_failed(self):
+        for summary, error in (("usable result", "child error"), ("[No final response]", None)):
+            result = _aggregate_fan_in([
+                {
+                    "task_index": 0,
+                    "status": "completed",
+                    "summary": summary,
+                    "terminal_reason": "COMPLETED",
+                    "error": error,
+                },
+            ], 1)
+
+            self.assertEqual(result["fan_in_status"], "blocked")
+            self.assertEqual(result["failed_task_indices"], [0])
 
 
 class TestSubagentCostRollup(unittest.TestCase):

@@ -2072,6 +2072,32 @@ def _apply_summary_budget(results: List[Dict[str, Any]], parent_agent) -> None:
         )
 
 
+def _is_usable_delegation_summary(value: Any) -> bool:
+    """Return whether a child summary contains usable non-sentinel text."""
+    if not isinstance(value, str):
+        return False
+    summary = value.strip()
+    if not summary:
+        return False
+    normalized = summary.casefold()
+    if normalized == "(empty)":
+        return False
+    return normalized.strip("[](){} \t\r\n") not in {
+        "",
+        "empty",
+        "no final response",
+    }
+
+
+def _get_runtime_exit_reason(runtime_result: Dict[str, Any], default: str = "") -> str:
+    """Return the first nonblank runtime exit reason, preferring turn metadata."""
+    for field in ("turn_exit_reason", "exit_reason"):
+        value = runtime_result.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return default
+
+
 def _run_single_child(
     task_index: int,
     goal: str,
@@ -2088,6 +2114,107 @@ def _run_single_child(
     Returns a structured result dict.
     """
     child_start = time.monotonic()
+
+    def _resume_instruction(terminal_reason: str) -> str:
+        instructions = {
+            "BUDGET_EXHAUSTED": (
+                f"Resume task {task_index} from the verified partial output and "
+                "complete the remaining work."
+            ),
+            "WAIT_TIMEOUT": (
+                f"Resume task {task_index} after the configured wait timeout and "
+                "verify the remaining work."
+            ),
+            "BLOCKED": (
+                f"Resume task {task_index} after the interruption and verify the "
+                "remaining work."
+            ),
+            "HARD_FAILURE": (
+                f"Resume task {task_index} after the child failure and verify the "
+                "work from the beginning."
+            ),
+        }
+        return instructions.get(
+            terminal_reason,
+            f"Resume task {task_index} and verify the remaining work.",
+        )
+
+    def _classify_runtime_result(runtime_result: Dict[str, Any]):
+        raw_summary = runtime_result.get("final_response")
+        summary = raw_summary if isinstance(raw_summary, str) else ""
+        usable_summary = _is_usable_delegation_summary(summary)
+        runtime_completed = runtime_result.get("completed") is True
+        interrupted = runtime_result.get("interrupted") is True
+        exit_reason = _get_runtime_exit_reason(runtime_result).lower()
+        normalized_exit_reason = exit_reason.replace("-", "_").replace(" ", "_")
+        is_timeout = runtime_result.get("timed_out") is True or "timeout" in normalized_exit_reason
+        is_cancellation = any(
+            marker in normalized_exit_reason
+            for marker in ("interrupt", "cancel", "abort")
+        )
+        is_explicit_failure = (
+            runtime_result.get("failed") is True
+            or runtime_result.get("exception") is not None
+            or runtime_result.get("crashed") is True
+            or any(
+                marker in normalized_exit_reason
+                for marker in ("error", "exception", "crash", "fail")
+            )
+        )
+        is_budget_exhausted = (
+            "max_iteration" in normalized_exit_reason
+            or "exhaust" in normalized_exit_reason
+            or "budget_exhausted" in normalized_exit_reason
+        )
+
+        def _valid_nonblank_items(value: Any) -> bool:
+            return (
+                isinstance(value, (list, tuple))
+                and bool(value)
+                and all(isinstance(item, str) and item.strip() for item in value)
+            )
+
+        checkpoint_valid = (
+            _valid_nonblank_items(runtime_result.get("completed_criteria"))
+            and _valid_nonblank_items(runtime_result.get("remaining_criteria"))
+            and isinstance(runtime_result.get("resume_instruction"), str)
+            and bool(runtime_result["resume_instruction"].strip())
+            and any(
+                _valid_nonblank_items(runtime_result.get(field))
+                for field in ("artifacts", "tests", "files_changed")
+            )
+        )
+
+        if is_explicit_failure:
+            return "error", "HARD_FAILURE", summary, _resume_instruction("HARD_FAILURE")
+        if is_timeout:
+            return "interrupted", "WAIT_TIMEOUT", summary, _resume_instruction("WAIT_TIMEOUT")
+        if interrupted or is_cancellation:
+            return "interrupted", "BLOCKED", summary, _resume_instruction("BLOCKED")
+        if is_budget_exhausted:
+            if usable_summary and not runtime_completed and checkpoint_valid:
+                return (
+                    "partial",
+                    "BUDGET_EXHAUSTED",
+                    summary,
+                    runtime_result["resume_instruction"],
+                )
+            return (
+                "error",
+                "BUDGET_EXHAUSTED",
+                summary,
+                _resume_instruction("BUDGET_EXHAUSTED"),
+            )
+        if usable_summary and runtime_completed:
+            return "completed", "COMPLETED", summary, ""
+        if usable_summary and not runtime_completed and checkpoint_valid:
+            return (
+                "partial",
+                "HARD_FAILURE",
+                summary,
+                runtime_result["resume_instruction"],
+            )
+        return "error", "HARD_FAILURE", summary, _resume_instruction("HARD_FAILURE")
 
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, "tool_progress_callback", None)
@@ -2429,10 +2556,14 @@ def _run_single_child(
 
             _error_entry = {
                 "task_index": task_index,
-                "status": "timeout" if is_timeout else "error",
+                "status": "interrupted" if is_timeout else "error",
                 "summary": None,
                 "error": _err,
                 "exit_reason": "timeout" if is_timeout else "error",
+                "terminal_reason": "WAIT_TIMEOUT" if is_timeout else "HARD_FAILURE",
+                "resume_instruction": _resume_instruction(
+                    "WAIT_TIMEOUT" if is_timeout else "HARD_FAILURE"
+                ),
                 "api_calls": child_api_calls,
                 "duration_seconds": duration,
                 "timeout_seconds": child_timeout if is_timeout else None,
@@ -2491,17 +2622,7 @@ def _run_single_child(
         # transport bug (misrouted provider, adapter returning empty
         # ChatCompletion, etc.). Treat it as a failure so the parent surfaces
         # it instead of silently accepting zero-content "success".
-        _empty_sentinel = summary.strip() == "(empty)"
-
-        if interrupted:
-            status = "interrupted"
-        elif summary and not _empty_sentinel:
-            # A summary means the subagent produced usable output.
-            # exit_reason ("completed" vs "max_iterations") already
-            # tells the parent *how* the task ended.
-            status = "completed"
-        else:
-            status = "failed"
+        status, terminal_reason, summary, resume_instruction = _classify_runtime_result(result)
 
         # Build tool trace from conversation messages (already in memory).
         # Uses tool_call_id to correctly pair parallel tool calls with results.
@@ -2541,13 +2662,19 @@ def _run_single_child(
                         # Fallback for messages without tool_call_id
                         tool_trace[-1].update(result_meta)
 
-        # Determine exit reason
-        if interrupted:
-            exit_reason = "interrupted"
-        elif completed:
-            exit_reason = "completed"
+        # Preserve the runtime's exit reason when it provides one.  This is
+        # machine metadata from the child, not a prose-derived classification.
+        _runtime_exit_reason = _get_runtime_exit_reason(result)
+        if _runtime_exit_reason:
+            exit_reason = _runtime_exit_reason
         else:
-            exit_reason = "max_iterations"
+            exit_reason = {
+                "WAIT_TIMEOUT": "timeout",
+                "BLOCKED": "interrupted",
+                "COMPLETED": "completed",
+                "BUDGET_EXHAUSTED": "max_iterations",
+                "HARD_FAILURE": "error",
+            }[terminal_reason]
 
         # Extract token counts (safe for mock objects)
         _input_tokens = getattr(child, "session_prompt_tokens", 0)
@@ -2562,6 +2689,8 @@ def _run_single_child(
             "duration_seconds": duration,
             "model": _model if isinstance(_model, str) else None,
             "exit_reason": exit_reason,
+            "terminal_reason": terminal_reason,
+            "resume_instruction": resume_instruction,
             "tokens": {
                 "input": (
                     _input_tokens if isinstance(_input_tokens, (int, float)) else 0
@@ -2589,8 +2718,19 @@ def _run_single_child(
                 else 0.0
             ),
         }
-        if status == "failed":
+        if status == "error":
             entry["error"] = result.get("error", "Subagent did not produce a response.")
+
+        for _checkpoint_field in (
+            "completed_criteria",
+            "remaining_criteria",
+            "resume_instruction",
+            "artifacts",
+            "tests",
+            "files_changed",
+        ):
+            if _checkpoint_field in result:
+                entry[_checkpoint_field] = result[_checkpoint_field]
 
         # A steer that queued after the child's final assistant turn had no
         # tool batch left to drain into.  The finalizer hands the undelivered
@@ -2725,6 +2865,9 @@ def _run_single_child(
             "status": "error",
             "summary": None,
             "error": str(exc),
+            "exit_reason": "error",
+            "terminal_reason": "HARD_FAILURE",
+            "resume_instruction": _resume_instruction("HARD_FAILURE"),
             "api_calls": 0,
             "duration_seconds": duration,
             "_child_role": getattr(child, "_delegate_role", None),
@@ -2824,6 +2967,109 @@ def _build_child_preserving_parent_tools(**kwargs):
             model_tools._last_resolved_tool_names = parent_tool_names
     child._delegate_saved_tool_names = parent_tool_names
     return child
+
+
+def _aggregate_fan_in(results: list, requested_count: int) -> Dict[str, Any]:
+    """Return a fail-closed machine verdict for a finalized child batch."""
+    expected_indices = set(range(requested_count))
+    seen_indices = set()
+    duplicate_indices = set()
+    failed_indices = set()
+    resume_instructions: Dict[str, str] = {}
+    terminal_counts: Dict[str, int] = {}
+    malformed = False
+    useful_branch = False
+    invalid_status = False
+    invalid_completed = False
+
+    def _has_nonempty_error(entry: Dict[str, Any]) -> bool:
+        error = entry.get("error")
+        if isinstance(error, str):
+            return bool(error.strip())
+        return bool(error)
+
+    def _is_valid_completed(entry: Dict[str, Any], task_index: Any) -> bool:
+        return (
+            isinstance(task_index, int)
+            and not isinstance(task_index, bool)
+            and task_index in expected_indices
+            and entry.get("status") == "completed"
+            and _is_usable_delegation_summary(entry.get("summary"))
+            and entry.get("terminal_reason") == "COMPLETED"
+            and not _has_nonempty_error(entry)
+        )
+
+    for position, entry in enumerate(results):
+        if not isinstance(entry, dict):
+            malformed = True
+            terminal_counts["malformed"] = terminal_counts.get("malformed", 0) + 1
+            if position in expected_indices:
+                failed_indices.add(position)
+            continue
+
+        raw_status = entry.get("status")
+        status = raw_status if isinstance(raw_status, str) and raw_status else "malformed"
+        terminal_counts[status] = terminal_counts.get(status, 0) + 1
+        task_index = entry.get("task_index")
+        valid_index = (
+            isinstance(task_index, int)
+            and not isinstance(task_index, bool)
+            and task_index in expected_indices
+        )
+        if not valid_index:
+            malformed = True
+            if position in expected_indices:
+                failed_indices.add(position)
+        else:
+            if task_index in seen_indices:
+                duplicate_indices.add(task_index)
+                malformed = True
+                if position in expected_indices:
+                    failed_indices.add(position)
+            seen_indices.add(task_index)
+
+        if status not in {"completed", "partial", "error", "interrupted"}:
+            invalid_status = True
+        if status == "completed" and valid_index and not _is_valid_completed(entry, task_index):
+            invalid_completed = True
+            if task_index not in duplicate_indices:
+                failed_indices.add(task_index)
+        elif status != "completed" and valid_index:
+            failed_indices.add(task_index)
+        if (
+            status == "partial" and valid_index
+        ) or _is_valid_completed(entry, task_index):
+            useful_branch = True
+        if (
+            valid_index
+            and status != "completed"
+            and isinstance(entry.get("resume_instruction"), str)
+            and entry["resume_instruction"].strip()
+        ):
+            resume_instructions[str(task_index)] = entry["resume_instruction"]
+
+    missing_indices = expected_indices - seen_indices
+    failed_indices.update(missing_indices)
+    malformed = malformed or bool(missing_indices) or bool(duplicate_indices)
+
+    if malformed or invalid_status or invalid_completed:
+        fan_in_status = "blocked"
+    elif len(results) == requested_count and all(
+        isinstance(entry, dict) and _is_valid_completed(entry, entry.get("task_index"))
+        for entry in results
+    ):
+        fan_in_status = "completed"
+    elif useful_branch:
+        fan_in_status = "partial"
+    else:
+        fan_in_status = "blocked"
+
+    return {
+        "fan_in_status": fan_in_status,
+        "terminal_counts": dict(sorted(terminal_counts.items())),
+        "failed_task_indices": sorted(failed_indices),
+        "resume_instructions": dict(sorted(resume_instructions.items())),
+    }
 
 
 def _parent_finalization_lock(parent_agent) -> threading.RLock:
@@ -3260,6 +3506,11 @@ def delegate_task(
                                         "status": "error",
                                         "summary": None,
                                         "error": str(exc),
+                                        "terminal_reason": "HARD_FAILURE",
+                                        "resume_instruction": (
+                                            f"Resume task {idx} after the child failure "
+                                            "and verify the work from the beginning."
+                                        ),
                                         "api_calls": 0,
                                         "duration_seconds": 0,
                                         "_child_role": getattr(
@@ -3272,6 +3523,11 @@ def delegate_task(
                                     "status": "interrupted",
                                     "summary": None,
                                     "error": "Parent agent interrupted — child did not finish in time",
+                                    "terminal_reason": "BLOCKED",
+                                    "resume_instruction": (
+                                        f"Resume task {idx} after the interruption and "
+                                        "verify the remaining work."
+                                    ),
                                     "api_calls": 0,
                                     "duration_seconds": 0,
                                     "_child_role": getattr(
@@ -3297,6 +3553,11 @@ def delegate_task(
                                 "status": "error",
                                 "summary": None,
                                 "error": str(exc),
+                                "terminal_reason": "HARD_FAILURE",
+                                "resume_instruction": (
+                                    f"Resume task {idx} after the child failure and "
+                                    "verify the work from the beginning."
+                                ),
                                 "api_calls": 0,
                                 "duration_seconds": 0,
                                 "_child_role": getattr(
@@ -3306,16 +3567,21 @@ def delegate_task(
                         results.append(entry)
                         completed_count += 1
 
-                        # Print per-task completion line above the spinner
-                        idx = entry["task_index"]
+                        # Print per-task completion line above the spinner.
+                        # Malformed worker results are retained for the
+                        # fail-closed fan-in verdict instead of crashing here.
+                        idx = entry.get("task_index") if isinstance(entry, dict) else None
                         label = (
-                            task_labels[idx] if idx < len(task_labels) else f"Task {idx}"
+                            task_labels[idx]
+                            if isinstance(idx, int) and 0 <= idx < len(task_labels)
+                            else f"Task {idx if idx is not None else '?'}"
                         )
-                        dur = entry.get("duration_seconds", 0)
-                        status = entry.get("status", "?")
+                        dur = entry.get("duration_seconds", 0) if isinstance(entry, dict) else 0
+                        status = entry.get("status", "?") if isinstance(entry, dict) else "?"
                         icon = "✓" if status == "completed" else "✗"
                         remaining = n_tasks - completed_count
-                        completion_line = f"{icon} [{idx+1}/{n_tasks}] {label}  ({dur}s)"
+                        display_index = idx + 1 if isinstance(idx, int) else "?"
+                        completion_line = f"{icon} [{display_index}/{n_tasks}] {label}  ({dur}s)"
                         if spinner_ref:
                             try:
                                 spinner_ref.print_above(completion_line)
@@ -3333,8 +3599,16 @@ def delegate_task(
                             except Exception as e:
                                 logger.debug("Spinner update_text failed: %s", e)
 
-            # Sort by task_index so results match input order
-            results.sort(key=lambda r: r["task_index"])
+            # Sort by task_index so results match input order. Keep malformed
+            # entries sortable so the aggregate can fail closed.
+            results.sort(
+                key=lambda r: (
+                    r.get("task_index", n_tasks)
+                    if isinstance(r, dict)
+                    and isinstance(r.get("task_index", n_tasks), int)
+                    else n_tasks
+                )
+            )
 
         # Cap subagent summaries against the parent's remaining context
         # headroom (split across the batch) before they enter the parent's
@@ -3368,6 +3642,7 @@ def delegate_task(
             "results": results,
             "total_duration_seconds": total_duration,
         }
+        combined.update(_aggregate_fan_in(results, n_tasks))
         if live_paths:
             combined["live_transcripts"] = list(live_paths)
         return combined
