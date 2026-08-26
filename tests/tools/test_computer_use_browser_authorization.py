@@ -288,7 +288,7 @@ def _patch_codesign(monkeypatch, proc):
 def test_driver_signature_valid_official_identity(monkeypatch):
     _patch_codesign(
         monkeypatch,
-        _codesign_proc(stderr="Identifier=com.trycua.driver\nTeamIdentifier=4YEC26S9KF\n"),
+        _codesign_proc(stderr="Identifier=com.trycua.driver\nTeamIdentifier=YCK386LBJ7\n"),
     )
     cb._validate_cua_driver_app_signature("/Applications/CuaDriver.app")  # no raise
 
@@ -298,7 +298,7 @@ def test_driver_signature_rejects_suffixed_identifier(monkeypatch):
 
     _patch_codesign(
         monkeypatch,
-        _codesign_proc(stderr="Identifier=com.trycua.driver.evil\nTeamIdentifier=4YEC26S9KF\n"),
+        _codesign_proc(stderr="Identifier=com.trycua.driver.evil\nTeamIdentifier=YCK386LBJ7\n"),
     )
     with pytest.raises(RuntimeError, match="identifier"):
         cb._validate_cua_driver_app_signature("/Applications/CuaDriver.app")
@@ -349,6 +349,21 @@ def test_resolve_app_path_has_no_applications_fallback(tmp_path):
     # /Applications fallback could launch a DIFFERENT install than the
     # resolved driver.
     assert cb._resolve_cua_driver_app_path(str(tmp_path / "cua-driver")) is None
+
+
+def test_resolve_app_path_follows_official_installer_symlink(tmp_path):
+    app_binary = tmp_path / "CuaDriver.app" / "Contents" / "MacOS" / "cua-driver"
+    app_binary.parent.mkdir(parents=True)
+    app_binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    app_binary.chmod(0o700)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    driver_link = bin_dir / "cua-driver"
+    driver_link.symlink_to(app_binary)
+
+    assert cb._resolve_cua_driver_app_path(str(driver_link)) == str(
+        tmp_path / "CuaDriver.app"
+    )
 
 
 def test_non_macos_embedded_daemon_keeps_direct_binary_launch():
@@ -429,6 +444,10 @@ def test_bounded_daemon_serves_with_approved_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(
         cb, "_resolve_mcp_invocation", lambda cmd: (cmd, ["mcp"])
     )
+    monkeypatch.setattr(
+        cb, "_resolve_cua_driver_app_path", lambda cmd: "/Applications/CuaDriver.app"
+    )
+    monkeypatch.setattr(cb, "_validate_cua_driver_app_signature", lambda app: None)
 
     daemon.start()
 
@@ -469,6 +488,10 @@ def test_unrestricted_daemon_serve_command_unchanged(monkeypatch):
     monkeypatch.setattr(
         cb, "_resolve_mcp_invocation", lambda cmd: (cmd, ["mcp"])
     )
+    monkeypatch.setattr(
+        cb, "_resolve_cua_driver_app_path", lambda cmd: "/Applications/CuaDriver.app"
+    )
+    monkeypatch.setattr(cb, "_validate_cua_driver_app_signature", lambda app: None)
 
     daemon.start()
 
@@ -624,6 +647,10 @@ def _captured_serve_command(monkeypatch, daemon):
     monkeypatch.setattr(cb.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(cb.subprocess, "run", _fake_run)
     monkeypatch.setattr(cb, "_resolve_mcp_invocation", lambda cmd: (cmd, ["mcp"]))
+    monkeypatch.setattr(
+        cb, "_resolve_cua_driver_app_path", lambda cmd: "/Applications/CuaDriver.app"
+    )
+    monkeypatch.setattr(cb, "_validate_cua_driver_app_signature", lambda app: None)
     daemon.start()
     return captured["command"]
 

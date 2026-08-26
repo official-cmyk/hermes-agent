@@ -602,11 +602,16 @@ def _resolve_cua_driver_app_path(driver_cmd: str) -> Optional[str]:
     chain never validated. If the resolved driver does not live inside an
     app bundle, the caller fails closed with install guidance.
     """
+    # The official macOS installer exposes ``~/.local/bin/cua-driver`` as a
+    # symlink into ``/Applications/CuaDriver.app``. Resolve that exact command
+    # before deriving the carrier bundle; this keeps the no-fallback security
+    # invariant while supporting the installer's canonical layout.
+    resolved_driver_cmd = os.path.realpath(driver_cmd)
     marker = ".app/Contents/MacOS/"
-    marker_index = driver_cmd.find(marker)
+    marker_index = resolved_driver_cmd.find(marker)
     if marker_index < 0:
         return None
-    candidate = driver_cmd[: marker_index + len(".app")]
+    candidate = resolved_driver_cmd[: marker_index + len(".app")]
     executable = os.path.join(candidate, "Contents", "MacOS", "cua-driver")
     if os.path.isfile(executable) and os.access(executable, os.X_OK):
         return candidate
@@ -618,7 +623,7 @@ def _resolve_cua_driver_app_path(driver_cmd: str) -> Optional[str]:
 # suffixed identifier ("com.trycua.driver.evil") or a different non-empty
 # team is an impostor bundle, not a variant.
 _CUA_DRIVER_BUNDLE_ID = "com.trycua.driver"
-_CUA_DRIVER_TEAM_ID = "4YEC26S9KF"
+_CUA_DRIVER_TEAM_ID = "YCK386LBJ7"
 
 
 def _validate_cua_driver_app_signature(app_path: str) -> None:
