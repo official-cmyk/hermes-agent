@@ -1263,6 +1263,15 @@ class SlackAdapter(BasePlatformAdapter):
         self._socket_mode_task = None
 
         client = getattr(handler, "client", None)
+        if client is not None:
+            # Quiesce the SDK before taking the task snapshot. Both
+            # monitor_current_session() and receive_messages() can otherwise
+            # replace their task attributes with a fresh connect() loop while
+            # teardown is awaiting cancellation. That rebound loop survives
+            # close_async() and retries forever against the closed aiohttp
+            # session ("Session is closed").
+            client.closed = True
+            client.auto_reconnect_enabled = False
         await _cancel_socket_tasks(
             [task] + [getattr(client, attr, None) for attr in _SOCKET_CLIENT_TASK_ATTRS]
         )
@@ -1275,6 +1284,13 @@ class SlackAdapter(BasePlatformAdapter):
                     "[Slack] Error while closing Socket Mode handler: %s",
                     e,
                     exc_info=True,
+                )
+            finally:
+                # The SDK rebinds task attributes during connect(). Sweep the
+                # live attributes again after close so a task created during a
+                # cancellation race cannot outlive the retired client.
+                await _cancel_socket_tasks(
+                    [getattr(client, attr, None) for attr in _SOCKET_CLIENT_TASK_ATTRS]
                 )
 
     async def _socket_transport_connected(self) -> Optional[bool]:

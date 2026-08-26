@@ -270,6 +270,98 @@ class TestSocketModeTeardown:
             f"{session.ws_connect_after_close} time(s)"
         )
 
+    @pytest.mark.asyncio
+    async def test_client_is_quiesced_before_cancellation_can_rebind_tasks(self, adapter):
+        """A cancellation callback must not be able to start a new reconnect.
+
+        The real SDK replaces its monitor/receiver task attributes from inside
+        connect().  This stand-in models a task that reacts to cancellation by
+        rebinding itself unless the client has already been marked closed.
+        """
+        handler = _FakeHandler()
+        client = handler.client
+
+        async def _rebind_on_cancel() -> None:
+            try:
+                await asyncio.sleep(float("inf"))
+            except asyncio.CancelledError:
+                if not client.closed:
+                    client.current_session_monitor = asyncio.create_task(client.connect())
+                raise
+
+        rebound_candidate = asyncio.create_task(_rebind_on_cancel())
+        client.current_session_monitor = rebound_candidate
+        adapter._handler = handler
+        adapter._socket_mode_task = asyncio.create_task(_spin())
+
+        await adapter._stop_socket_mode_handler()
+        await asyncio.sleep(0.03)
+
+        assert client.closed is True
+        assert client.auto_reconnect_enabled is False
+        assert client.current_session_monitor is rebound_candidate
+        assert rebound_candidate.done()
+        assert handler.client.aiohttp_client_session.ws_connect_after_close == 0
+
+    @pytest.mark.asyncio
+    async def test_twenty_reconnect_teardowns_leave_no_reconnect_tasks(self, adapter):
+        """Twenty cancellation races must leave no reconnect task behind."""
+        baseline = set(asyncio.all_tasks())
+        sessions = []
+
+        for cycle in range(20):
+            handler = _FakeHandler()
+            client = handler.client
+            loop = asyncio.get_running_loop()
+
+            def _spawn_reconnect(client=client, cycle=cycle) -> None:
+                client.current_session_monitor = asyncio.create_task(
+                    client.connect(), name=f"slack-reconnect-cycle-{cycle}"
+                )
+
+            async def _schedule_rebind_on_cancel(
+                client=client, loop=loop, spawn_reconnect=_spawn_reconnect
+            ) -> None:
+                try:
+                    await asyncio.sleep(float("inf"))
+                except asyncio.CancelledError:
+                    if not client.closed:
+                        loop.call_later(0.02, spawn_reconnect)
+                    raise
+
+            candidate = asyncio.create_task(
+                _schedule_rebind_on_cancel(),
+                name=f"slack-rebind-candidate-{cycle}",
+            )
+            client.current_session_monitor = candidate
+            adapter._handler = handler
+            adapter._socket_mode_task = asyncio.create_task(
+                _spin(), name=f"slack-socket-cycle-{cycle}"
+            )
+
+            # Let the cancellation candidate enter its await so teardown
+            # exercises its cancellation callback instead of cancelling it
+            # before the coroutine starts.
+            await asyncio.sleep(0)
+            await adapter._stop_socket_mode_handler()
+            sessions.append(client.aiohttp_client_session)
+
+        await asyncio.sleep(0.08)
+        reconnect_tasks = [
+            task
+            for task in asyncio.all_tasks() - baseline
+            if not task.done() and task.get_name().startswith("slack-reconnect-cycle-")
+        ]
+        attempts_after_close = sum(session.ws_connect_after_close for session in sessions)
+
+        for task in reconnect_tasks:
+            task.cancel()
+        if reconnect_tasks:
+            await asyncio.gather(*reconnect_tasks, return_exceptions=True)
+
+        assert reconnect_tasks == []
+        assert attempts_after_close == 0
+
 
 class TestSocketModeRestart:
 
