@@ -197,6 +197,7 @@ def adapter():
 def _attach(adapter, handler):
     """Wire a handler into the adapter the way _start_socket_mode_handler does."""
     adapter._handler = handler
+    _slack_mod._instrument_socket_client_connect(handler.client)
     task = asyncio.create_task(handler.start_async())
     adapter._socket_mode_task = task
     return task
@@ -269,6 +270,33 @@ class TestSocketModeTeardown:
             "a client task retried against a closed session "
             f"{session.ws_connect_after_close} time(s)"
         )
+
+    @pytest.mark.asyncio
+    async def test_detached_connect_task_is_stopped_before_session_closes(self, adapter):
+        """A reconnect task must remain owned after the SDK drops its reference."""
+        handler = _FakeHandler()
+        client = handler.client
+        _attach(adapter, handler)
+
+        detached = asyncio.create_task(
+            client.connect(), name="slack-detached-reconnect"
+        )
+        client.current_session_monitor = detached
+        await asyncio.sleep(0.01)
+        # The SDK replaces these attributes while reconnecting.  Teardown must
+        # still own the previous task after its only public reference is gone.
+        client.current_session_monitor = None
+
+        try:
+            await adapter._stop_socket_mode_handler()
+            await asyncio.sleep(0.03)
+
+            assert detached.done(), "a detached reconnect task outlived teardown"
+            assert client.aiohttp_client_session.ws_connect_after_close == 0
+        finally:
+            if not detached.done():
+                detached.cancel()
+                await asyncio.gather(detached, return_exceptions=True)
 
     @pytest.mark.asyncio
     async def test_client_is_quiesced_before_cancellation_can_rebind_tasks(self, adapter):

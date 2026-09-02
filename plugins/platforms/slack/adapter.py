@@ -708,6 +708,57 @@ _SOCKET_CLIENT_TASK_ATTRS = (
 # call must not be able to hold up shutdown indefinitely.
 _SOCKET_TASK_CANCEL_TIMEOUT_S = 3.0
 
+# Per-client state installed by ``_instrument_socket_client_connect``.  The
+# Slack SDK replaces its public task attributes while reconnecting, so those
+# attributes are not a complete ownership record for work already inside
+# ``connect()``.
+_SOCKET_CONNECT_TRACKER_ATTR = "_hermes_socket_connect_tracker"
+
+
+def _instrument_socket_client_connect(client: Any) -> None:
+    """Track every task that enters this client's reconnect loop.
+
+    SocketModeClient.connect() retries forever and SDK task attributes can be
+    rebound while it runs.  Tracking at the method boundary keeps ownership of
+    an older task even after the SDK drops its public reference to it.
+    """
+    if client is None or getattr(client, _SOCKET_CONNECT_TRACKER_ATTR, None):
+        return
+
+    original_connect = getattr(client, "connect", None)
+    if not callable(original_connect):
+        return
+
+    tracker = {"closing": False, "tasks": set()}
+
+    async def _tracked_connect(*args: Any, **kwargs: Any) -> Any:
+        if tracker["closing"]:
+            raise asyncio.CancelledError
+
+        task = asyncio.current_task()
+        if task is not None:
+            tracker["tasks"].add(task)
+        try:
+            return await original_connect(*args, **kwargs)
+        finally:
+            if task is not None:
+                tracker["tasks"].discard(task)
+
+    setattr(client, _SOCKET_CONNECT_TRACKER_ATTR, tracker)
+    setattr(client, "connect", _tracked_connect)
+
+
+def _socket_client_tasks(client: Any) -> list[Any]:
+    """Return both SDK-published and Hermes-tracked tasks for *client*."""
+    if client is None:
+        return []
+
+    tasks = [getattr(client, attr, None) for attr in _SOCKET_CLIENT_TASK_ATTRS]
+    tracker = getattr(client, _SOCKET_CONNECT_TRACKER_ATTR, None)
+    if tracker:
+        tasks.extend(list(tracker["tasks"]))
+    return tasks
+
 
 async def _cancel_socket_tasks(tasks: Any) -> None:
     """Cancel Socket Mode tasks and wait, with a bound, for them to finish.
@@ -1234,6 +1285,7 @@ class SlackAdapter(BasePlatformAdapter):
             self._app, self._app_token, proxy=self._proxy_url
         )
         _apply_slack_proxy(self._handler.client, self._proxy_url)
+        _instrument_socket_client_connect(self._handler.client)
 
         task = asyncio.create_task(self._handler.start_async())
         self._socket_mode_task = task
@@ -1272,9 +1324,10 @@ class SlackAdapter(BasePlatformAdapter):
             # session ("Session is closed").
             client.closed = True
             client.auto_reconnect_enabled = False
-        await _cancel_socket_tasks(
-            [task] + [getattr(client, attr, None) for attr in _SOCKET_CLIENT_TASK_ATTRS]
-        )
+            tracker = getattr(client, _SOCKET_CONNECT_TRACKER_ATTR, None)
+            if tracker:
+                tracker["closing"] = True
+        await _cancel_socket_tasks([task] + _socket_client_tasks(client))
 
         if handler is not None:
             try:
@@ -1289,9 +1342,7 @@ class SlackAdapter(BasePlatformAdapter):
                 # The SDK rebinds task attributes during connect(). Sweep the
                 # live attributes again after close so a task created during a
                 # cancellation race cannot outlive the retired client.
-                await _cancel_socket_tasks(
-                    [getattr(client, attr, None) for attr in _SOCKET_CLIENT_TASK_ATTRS]
-                )
+                await _cancel_socket_tasks(_socket_client_tasks(client))
 
     async def _socket_transport_connected(self) -> Optional[bool]:
         """Best-effort check of current Socket Mode transport state."""
