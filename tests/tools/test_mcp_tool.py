@@ -576,6 +576,34 @@ class TestToolHandler:
         finally:
             _servers.pop("test_srv", None)
 
+    def test_successful_call_starts_one_child_watcher(self):
+        """A real RPC races one watcher without leaking a probe coroutine."""
+        from tools.mcp_tool import _make_tool_handler, _servers
+
+        mock_session = MagicMock()
+        mock_session.call_tool = AsyncMock(
+            return_value=_make_call_result("hello world", is_error=False)
+        )
+        server = _make_mock_server("test_srv", session=mock_session)
+        watcher_calls = 0
+
+        async def watch_children(_server):
+            nonlocal watcher_calls
+            watcher_calls += 1
+            await asyncio.Event().wait()
+
+        _servers["test_srv"] = server
+
+        try:
+            handler = _make_tool_handler("test_srv", "greet", 120)
+            with patch.object(type(server), "_watch_stdio_children", watch_children), \
+                 self._patch_mcp_loop():
+                result = json.loads(handler({"name": "world"}))
+            assert result["result"] == "hello world"
+            assert watcher_calls == 1
+        finally:
+            _servers.pop("test_srv", None)
+
 
     def test_recycled_stdio_server_reconnects_lazily_on_tool_call(self):
         from tools.mcp_tool import _make_tool_handler, _servers
@@ -838,6 +866,27 @@ class TestDiscoverAndRegister:
 
 class TestMCPServerTask:
     """Test the MCPServerTask lifecycle with mocked MCP SDK."""
+
+    @pytest.mark.parametrize(
+        ("tracked_pids", "live_pids", "expected"),
+        [
+            (set(), set(), False),
+            ({101}, {101}, False),
+            ({101, 102}, {102}, False),
+            ({101, 102}, set(), True),
+        ],
+    )
+    def test_stdio_children_dead_requires_all_tracked_children_to_exit(
+        self, tracked_pids, live_pids, expected
+    ):
+        """Unknown or partially-live child state must not trigger fail-fast."""
+        from tools.mcp_tool import MCPServerTask
+
+        server = MCPServerTask("test_srv")
+        server._stdio_child_pids = tracked_pids
+
+        with patch("psutil.pid_exists", side_effect=lambda pid: pid in live_pids):
+            assert server._stdio_children_dead() is expected
 
     def _mock_stdio_and_session(self, session):
         """Return patches for stdio_client and ClientSession as async CMs."""
